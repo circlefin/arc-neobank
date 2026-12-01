@@ -2,7 +2,7 @@
 
 Manage a business treasury on Arc Testnet with a passkey. This [Next.js](https://nextjs.org/docs) sample uses [Supabase](https://supabase.com/docs), [ZeroDev smart accounts](https://docs.zerodev.app/), and [App Kits](https://docs.arc.io/app-kit) to demonstrate payments, swaps, bridging, earning, and borrowing. It also demonstrates fiat-to-USDC onramping with [Onramp Kit](https://docs.arc.io/app-kit/onramp) in sandbox. ZeroDev sponsors gas, and users sign transactions without a browser wallet.
 
-[![Try it on Arc Studio](public/try-it-on-arc-studio.svg)](https://studio.arc.io/app?prompt=Clone%20the%20GitHub%20repo%20https%3A%2F%2Fgithub.com%2Fakelani-circle%2Farc-neobank%20on%20the%20codex%2Fimport-sample-app%20branch%20and%20help%20me%20run%20it%20locally%2C%20then%20walk%20me%20through%20how%20it%20works.)
+[![Try it on Arc Studio](public/try-it-on-arc-studio.svg)](https://studio.arc.io/app?prompt=Clone%20the%20GitHub%20repo%20https%3A%2F%2Fgithub.com%2Fcirclefin%2Farc-neobank%20and%20help%20me%20run%20it%20locally%2C%20then%20walk%20me%20through%20how%20it%20works.)
 
 <img alt="Arcbeat Neobank dashboard" src="public/screenshot.png" />
 
