@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="178" height="38" viewBox="0 0 178 38" role="img" aria-labelledby="title">
+  <title id="title">Try it on Arc Studio</title>
+  <rect width="178" height="38" rx="8" fill="#3E74BB"/>
+  <svg x="17" y="12" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>
+  </svg>
+  <text x="39" y="24" fill="#fff" font-family="Inter, system-ui, sans-serif" font-size="14" font-weight="500">Try it on Arc Studio</text>
+</svg>
