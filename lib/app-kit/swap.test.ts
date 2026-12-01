@@ -18,8 +18,37 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { zeroAddress } from "viem";
 import { parseAmount } from "@/lib/format";
-import { sumProviderFees } from "./swap";
+import { appKit } from "./core";
+import { executeSwap, sumProviderFees } from "./swap";
+import { createKernelWallet } from "./wallet";
+
+test("swap execution enforces the minimum output from the reviewed quote", async (context) => {
+  const wallet = createKernelWallet(zeroAddress, async () => {
+    throw new Error("The mock should handle the swap.");
+  });
+  const calls: Parameters<typeof appKit.swap>[0][] = [];
+  context.mock.method(appKit, "swap", async (params: Parameters<typeof appKit.swap>[0]) => {
+    calls.push(params);
+    return { txHash: "0xaa" };
+  });
+
+  await executeSwap(wallet, {
+    from: "USDC",
+    to: "EURC",
+    amountIn: parseAmount("10"),
+    expectedOut: parseAmount("9"),
+    minimumOut: parseAmount("8.975001"),
+    slippageBasisPoints: BigInt(50),
+    fee: BigInt(0),
+    rate: parseAmount("0.9"),
+    priceImpactBasisPoints: BigInt(0),
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].config?.stopLimit, "8.975001");
+});
 
 describe("sumProviderFees", () => {
   test("is zero with no fees", () => {

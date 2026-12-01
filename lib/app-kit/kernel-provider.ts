@@ -17,13 +17,18 @@
  */
 
 import {
+  formatUserOperationRequest,
+  getUserOperationError,
+  getUserOperationHash,
   UserOperationReceiptNotFoundError,
   type UserOperationReceipt,
 } from "viem/account-abstraction";
 import {
+  BaseError,
   isAddressEqual,
   isHex,
   numberToHex,
+  RpcRequestError,
   type Address,
   type EIP1193Parameters,
   type Hex,
@@ -32,26 +37,73 @@ import {
   type TypedDataDefinition,
   type WalletRpcSchema,
 } from "viem";
-import type { BusinessAccount } from "@/lib/business-account";
+import type { BusinessAccount, createAccountClient } from "@/lib/business-account";
 import { recordUserOperationIncluded, recordUserOperationSent } from "@/lib/diagnostics";
 
 // The parts of a UserOperation's receipt this provider reads.
-type OperationReceipt = Pick<UserOperationReceipt, "success" | "reason"> & {
+type OperationReceipt = Pick<UserOperationReceipt, "success" | "reason" | "logs"> & {
   receipt: Pick<
     UserOperationReceipt["receipt"],
     "transactionHash" | "blockHash" | "blockNumber" | "gasUsed" | "logs"
   >;
 };
 
+// Registers the signed operation before broadcast. Returns a way to clear a definite rejection.
+export type TrackSubmission = (hash: Hex) => () => void;
+
 // The slice of a ZeroDev account client this provider needs.
 export type KernelClient = {
   account: Pick<BusinessAccount, "isDeployed" | "signMessage" | "signTypedData">;
   sendUserOperation(args: {
     calls: { to: Address; data: Hex; value: bigint }[];
-  }): Promise<Hex>;
+  }, trackSubmission?: TrackSubmission): Promise<Hex>;
   waitForUserOperationReceipt(args: { hash: Hex }): Promise<OperationReceipt>;
   getUserOperationReceipt(args: { hash: Hex }): Promise<OperationReceipt>;
 };
+
+export function toKernelClient(client: ReturnType<typeof createAccountClient>): KernelClient {
+  return {
+    account: client.account,
+    waitForUserOperationReceipt: (args) => client.waitForUserOperationReceipt(args),
+    getUserOperationReceipt: (args) => client.getUserOperationReceipt(args),
+    async sendUserOperation({ calls }, trackSubmission) {
+      if (!trackSubmission) return client.sendUserOperation({ calls });
+
+      const { account, chain } = client;
+      const prepared = await client.prepareUserOperation({ calls });
+      const signature = await account.signUserOperation(prepared);
+      const operation = { ...prepared, signature };
+      const hash = getUserOperationHash({
+        chainId: chain.id,
+        entryPointAddress: account.entryPoint.address,
+        entryPointVersion: account.entryPoint.version,
+        userOperation: operation,
+      });
+      const clear = trackSubmission(hash);
+
+      try {
+        // Submit exactly what was hashed, without preparing or signing it a second time.
+        return await client.request({
+          method: "eth_sendUserOperation",
+          params: [formatUserOperationRequest(operation), account.entryPoint.address],
+        }, { retryCount: 0 });
+      } catch (caught) {
+        if (!(caught instanceof BaseError)) throw caught;
+        if (isSubmissionRejected(caught)) clear();
+        throw getUserOperationError(caught, { ...operation, calls });
+      }
+    },
+  };
+}
+
+function isSubmissionRejected(error: BaseError) {
+  const rpcError = error.walk((cause) => cause instanceof RpcRequestError);
+  if (!(rpcError instanceof RpcRequestError)) return false;
+  // An already-known operation is still pending, even if the bundler returned an error.
+  if (/already|duplicate|nonce/i.test(rpcError.details ?? rpcError.message)) return false;
+  const { code } = rpcError;
+  return code === -32602 || (code >= -32508 && code <= -32500);
+}
 
 type KernelProviderOptions = {
   chainId: number;
@@ -59,7 +111,7 @@ type KernelProviderOptions = {
   getKernelClient: () => Promise<KernelClient>;
   publicClient: { request(request: EIP1193Parameters<PublicRpcSchema>): Promise<unknown> };
   // Wraps sending each operation App Kit asks for, so a keyed wallet can record it.
-  recordSend?: (send: () => Promise<Hex>) => Promise<Hex>;
+  recordSend?: (send: (trackSubmission: TrackSubmission) => Promise<Hex>) => Promise<Hex>;
 };
 
 // What App Kit's Viem adapter can ask of a wallet: wallet calls, and reads it expects the wallet to pass on.
@@ -204,12 +256,17 @@ export class KernelProvider {
 
   private async send(calls: readonly RpcCall[]) {
     const client = await this.options.getKernelClient();
-    const send = () => this.sendRecorded(client, calls.map(toCall));
+    const send = (trackSubmission?: TrackSubmission) =>
+      this.sendRecorded(client, calls.map(toCall), trackSubmission);
     return this.options.recordSend ? this.options.recordSend(send) : send();
   }
 
-  private async sendRecorded(client: KernelClient, calls: ReturnType<typeof toCall>[]) {
-    const hash = await client.sendUserOperation({ calls });
+  private async sendRecorded(
+    client: KernelClient,
+    calls: ReturnType<typeof toCall>[],
+    trackSubmission?: TrackSubmission,
+  ) {
+    const hash = await client.sendUserOperation({ calls }, trackSubmission);
     recordUserOperationSent(this.options.chainId, hash);
     return hash;
   }
@@ -293,7 +350,10 @@ export class KernelProvider {
   }
 }
 
-function recordIncluded(hash: Hex, { success, reason, receipt }: OperationReceipt) {
+function recordIncluded(
+  hash: Hex,
+  { success, reason, receipt }: Pick<OperationReceipt, "success" | "reason" | "receipt">,
+) {
   recordUserOperationIncluded(hash, {
     transactionHash: receipt.transactionHash,
     success,

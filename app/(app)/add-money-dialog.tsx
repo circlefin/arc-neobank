@@ -57,7 +57,7 @@ import {
 } from "@/components/ui/select";
 import { failOperation, type OperationError } from "@/lib/app-kit/core";
 import type { ChainHoldings } from "@/lib/app-kit/treasury";
-import { depositToUnifiedBalance } from "@/lib/app-kit/unified-balance";
+import { depositToUnifiedBalance, requireGatewayBackup } from "@/lib/app-kit/unified-balance";
 import { readCashBalances } from "@/lib/business-account";
 import { requireChainById } from "@/lib/chains";
 import { formatTokenAmount, parseAmount } from "@/lib/format";
@@ -320,8 +320,9 @@ function CryptoDeposit({ passkeyId, sources, onBack, onComplete }: CryptoDeposit
     setStep("processing");
     try {
       // Authorized with the first deposit on a chain, so Unified Balance can move to cash later.
-      const signer = await getUnifiedBalanceSigner(passkeyId);
       const chain = requireChainById(source.chainId);
+      await requireGatewayBackup(wallet.address, chain);
+      const signer = await getUnifiedBalanceSigner(passkeyId);
       const receipt = await wallet.runOnce(idempotencyKey.key, (keyed) =>
         depositToUnifiedBalance(keyed, { chain, amount: parseAmount(amount), signer }),
       );

@@ -81,9 +81,13 @@ export async function quoteSwap(
 // One passkey prompt: App Kit sends the approval and the swap as one batch.
 export async function executeSwap(
   wallet: BusinessWallet,
-  request: SwapRequest,
+  quote: SwapQuote,
 ): Promise<OperationReceipt> {
-  const result = await appKit.swap(toSwapParams(wallet, request));
+  const params = toSwapParams(wallet, quote);
+  const result = await appKit.swap({
+    ...params,
+    config: { ...params.config, stopLimit: toKitAmount(quote.minimumOut) },
+  });
   return {
     transactionHash: result.txHash,
     explorerUrl: result.explorerUrl ?? explorerTransactionUrl(ARC, result.txHash),

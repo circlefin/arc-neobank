@@ -18,9 +18,10 @@
 
 import { createViemAdapterFromPrivateKey } from "@circle-fin/adapter-viem-v2";
 import { UnifiedBalanceChain, type SpendParams } from "@circle-fin/app-kit";
-import { parseAbi, type Address, type Hex } from "viem";
-import { getChainClient } from "@/lib/business-account";
+import type { Address, Hex } from "viem";
+import { hasMatchingBackupPasskey } from "@/lib/business-account";
 import { ARC, explorerTransactionUrl, findChainByKitName, type AppChain } from "@/lib/chains";
+import { gatewayDelegateCall, isGatewayDelegate } from "@/lib/gateway-delegates";
 import {
   appKit,
   createReadOnlyAdapter,
@@ -34,10 +35,6 @@ import type { BusinessWallet } from "./wallet";
 
 // Browser only. Unified Balance only accepts transfers signed by a plain key, so the account
 // authorizes one when it first deposits on a chain, and that key signs every move to cash.
-
-const GATEWAY_WALLET_ABI = parseAbi([
-  "function isAuthorizedForBalance(address token, address depositor, address addr) view returns (bool)",
-]);
 
 export type DepositRequest = {
   chain: AppChain;
@@ -55,12 +52,7 @@ export async function depositToUnifiedBalance(
   const context = { chain: chain.kit };
   const token = chain.usdcAddress;
 
-  const isSigner = await getChainClient(chain.viem).readContract({
-    address: chain.gatewayWallet,
-    abi: GATEWAY_WALLET_ABI,
-    functionName: "isAuthorizedForBalance",
-    args: [token, address, signer],
-  });
+  const isSigner = await isGatewayDelegate(chain, address, signer);
 
   const requests = await Promise.all([
     adapter.prepareAction(
@@ -82,17 +74,33 @@ export async function depositToUnifiedBalance(
     if (!callData) throw new Error("App Kit didn't return call data for a batch.");
     return [callData];
   });
-  const result = await adapter.batchExecute(calls, chain.kit);
+  return toGatewayReceipt(await adapter.batchExecute(calls, chain.kit), chain);
+}
+
+function toGatewayReceipt(
+  result: Awaited<ReturnType<BusinessWallet["adapter"]["batchExecute"]>>,
+  chain: AppChain,
+): OperationReceipt {
   const failed = result.receipts.find((receipt) => receipt.status !== "success");
-  if (failed || result.error) {
-    throw result.error ?? new Error("The deposit was turned down onchain.");
+  const transactionHash = result.receipts.at(-1)?.txHash;
+  if (failed || result.error || !transactionHash) {
+    throw result.error ?? new Error("Couldn't confirm the Unified Balance operation.");
   }
 
-  const transactionHash = result.receipts.at(-1)?.txHash ?? result.batchId;
   return {
     transactionHash,
     explorerUrl: explorerTransactionUrl(chain, transactionHash),
   };
+}
+
+export async function requireGatewayBackup(account: Address, chain: AppChain) {
+  if (!(await hasMatchingBackupPasskey(account, chain))) {
+    throw new OperationFailure({
+      message: "Enable your backup passkey for " + chain.label + " in Settings → Security first.",
+      detail: "Unified Balance delegates must be recoverable on their source network.",
+      canRetry: false,
+    });
+  }
 }
 
 // The whole amount reaches cash. Each chain it's drawn from pays its own fee on top.
@@ -106,6 +114,26 @@ export type MoveToCashQuote = {
 
 type ChainAllocation = { chain: SpendChain; amount: bigint };
 type ChainBalance = { chain: SpendChain; balance: bigint };
+
+// A recovered owner starts with no delegates. Authorize the new signer on the source chains
+// when they next choose to move funds, using the wallet's signed, retryable operations.
+export async function authorizeUnifiedBalanceSpending(
+  wallet: BusinessWallet,
+  quote: MoveToCashQuote,
+  signer: Address,
+  idempotencyKey: string,
+) {
+  for (const allocation of quote.allocations) {
+    const chain = findChainByKitName(allocation.chain);
+    if (!chain) throw new Error("Unsupported Unified Balance source.");
+    if (await isGatewayDelegate(chain, wallet.address, signer)) continue;
+    await requireGatewayBackup(wallet.address, chain);
+    await wallet.runOnce(idempotencyKey + ":delegate:" + chain.viem.id, async ({ adapter }) => {
+      const call = gatewayDelegateCall(chain, signer, "addDelegate");
+      return toGatewayReceipt(await adapter.batchExecute([call], chain.kit), chain);
+    });
+  }
+}
 
 // Gateway turns down a move when a chain can't cover what it sends plus its fee. A chain's fee
 // only shows once a split is quoted, so split again leaving room for it, a few times at most.
@@ -253,9 +281,15 @@ export async function moveToCash(
       canRetry: false,
     });
   }
-  const adapter = createViemAdapterFromPrivateKey({ privateKey: await unlockKey() });
-
   sentMoves.add(idempotencyKey);
+  let adapter: ReturnType<typeof createViemAdapterFromPrivateKey>;
+  try {
+    adapter = createViemAdapterFromPrivateKey({ privateKey: await unlockKey() });
+  } catch (error) {
+    // The spend was never submitted. The same request can try to unlock again.
+    sentMoves.delete(idempotencyKey);
+    throw error;
+  }
   const result = await appKit.unifiedBalance.spend({
     // The key signs for the business account's Unified Balance.
     from: { adapter, sourceAccount: account, allocations: toKitAllocations(quote.allocations) },

@@ -34,7 +34,13 @@ import {
   type AppChain,
 } from "@/lib/chains";
 import type { OperationReceipt } from "./core";
-import { KernelProvider, type KernelClient } from "./kernel-provider";
+import { KernelProvider, toKernelClient, type KernelClient } from "./kernel-provider";
+
+export type OperationSubmission = { chain: AppChain; hash: Hex };
+type TrackOperation = (submission: OperationSubmission) => () => void;
+type SettledOperation = OperationReceipt & {
+  logs: Awaited<ReturnType<KernelClient["waitForUserOperationReceipt"]>>["logs"];
+};
 
 // The business account as App Kit sees it: an ordinary wallet, backed by the passkey.
 export type BusinessWallet = {
@@ -42,25 +48,23 @@ export type BusinessWallet = {
   adapter: ViemAdapter;
   // Runs a payment once per idempotency key. A retry after an earlier try went through gets that
   // try's receipt instead of paying again.
-  runOnce<T>(
+  runOnce(
     idempotencyKey: string,
-    operation: (wallet: BusinessWallet) => Promise<T>,
-  ): Promise<T | OperationReceipt>;
+    operation: (wallet: BusinessWallet) => Promise<OperationReceipt>,
+  ): Promise<OperationReceipt>;
+  trackOperation(track: TrackOperation): BusinessWallet;
+  waitForOperation(submission: OperationSubmission): Promise<SettledOperation | null>;
 };
-
-type SentOperation = { chain: AppChain; hash: Hex };
 
 // Browser only: every operation is signed with the passkey. Nothing is signed until one is sent.
 export function createBusinessWallet(
   passkey: WebAuthnKey,
   address: Address,
 ): BusinessWallet {
-  return createKernelWallet(address, async (chain) =>
-    createAccountClient(
-      await createBusinessAccount(passkey, address, chain.viem),
-      chain.viem,
-    ),
-  );
+  return createKernelWallet(address, async (chain) => {
+    const account = await createBusinessAccount(passkey, address, chain.viem);
+    return toKernelClient(createAccountClient(account, chain.viem));
+  });
 }
 
 // Browser only: the Operator's passkey pays within its permission, which exists on Arc only.
@@ -73,9 +77,8 @@ export function createOperatorWallet(
     if (chain.viem.id !== ARC.viem.id) {
       throw new Error(`An Operator can't pay on ${chain.label}.`);
     }
-    return createAccountClient(
-      await createOperatorAccount(address, permission, ownerPasskey),
-    );
+    const account = await createOperatorAccount(address, permission, ownerPasskey);
+    return toKernelClient(createAccountClient(account));
   });
 }
 
@@ -86,21 +89,24 @@ export function createKernelWallet(
 ): BusinessWallet {
   const clients = new Map<number, Promise<KernelClient>>();
   // The operation each idempotency key's latest try sent.
-  const sent = new Map<string, SentOperation>();
+  const sent = new Map<string, OperationSubmission>();
+  const inFlight = new Map<string, Promise<OperationReceipt>>();
 
   function clientFor(chain: AppChain) {
     let client = clients.get(chain.viem.id);
     if (!client) {
       client = createClient(chain);
       clients.set(chain.viem.id, client);
+      client.catch(() => clients.delete(chain.viem.id));
     }
     return client;
   }
 
   function createAdapter(
-    recordSend?: (chain: AppChain, send: () => Promise<Hex>) => Promise<Hex>,
+    track?: TrackOperation,
   ) {
     const providers = new Map<number, KernelProvider>();
+    let hasSent = false;
 
     function providerFor(chainId: number) {
       let provider = providers.get(chainId);
@@ -111,7 +117,11 @@ export function createKernelWallet(
           address,
           publicClient: getChainClient(chain.viem),
           getKernelClient: () => clientFor(chain),
-          recordSend: recordSend && ((send) => recordSend(chain, send)),
+          recordSend: track && ((send) => {
+            if (hasSent) throw new Error("A payment tried to submit a second operation.");
+            hasSent = true;
+            return send((hash) => track({ chain, hash }));
+          }),
         });
         providers.set(chainId, provider);
       }
@@ -136,38 +146,49 @@ export function createKernelWallet(
   }
 
   // The earlier try's receipt if it went through. Null if it reverted, so nothing moved.
-  async function settle({ chain, hash }: SentOperation): Promise<OperationReceipt | null> {
+  async function settle({ chain, hash }: OperationSubmission): Promise<SettledOperation | null> {
     const client = await clientFor(chain);
     // Waits while the operation is still pending, so a retry can't overtake it.
-    const { success, receipt } = await client.waitForUserOperationReceipt({ hash });
+    const { success, receipt, logs } = await client.waitForUserOperationReceipt({ hash });
     if (!success) return null;
     return {
       transactionHash: receipt.transactionHash,
       explorerUrl: explorerTransactionUrl(chain, receipt.transactionHash),
+      logs,
     };
   }
 
   const wallet: BusinessWallet = {
     address,
     adapter: createAdapter(),
-    async runOnce(idempotencyKey, operation) {
-      const earlier = sent.get(idempotencyKey);
-      if (earlier) {
-        const receipt = await settle(earlier);
-        if (receipt) return receipt;
-        sent.delete(idempotencyKey);
-      }
+    trackOperation(track) {
+      return { ...wallet, adapter: createAdapter(track) };
+    },
+    waitForOperation: settle,
+    runOnce(idempotencyKey, operation) {
+      const pending = inFlight.get(idempotencyKey);
+      if (pending) return pending;
 
-      let hasSent = false;
-      const adapter = createAdapter(async (chain, send) => {
-        // Each payment is one batched operation, so the latest one says whether it went through.
-        if (hasSent) throw new Error("A payment sent a second operation, so a retry couldn't check it.");
-        hasSent = true;
-        const hash = await send();
-        sent.set(idempotencyKey, { chain, hash });
-        return hash;
+      const attempt = Promise.resolve().then(async () => {
+        const earlier = sent.get(idempotencyKey);
+        if (earlier) {
+          const receipt = await settle(earlier);
+          if (receipt) return {
+            transactionHash: receipt.transactionHash,
+            explorerUrl: receipt.explorerUrl,
+          };
+          sent.delete(idempotencyKey);
+        }
+
+        return operation(wallet.trackOperation((submission) => {
+          sent.set(idempotencyKey, submission);
+          return () => sent.delete(idempotencyKey);
+        }));
+      }).finally(() => {
+        inFlight.delete(idempotencyKey);
       });
-      return operation({ ...wallet, adapter });
+      inFlight.set(idempotencyKey, attempt);
+      return attempt;
     },
   };
   return wallet;

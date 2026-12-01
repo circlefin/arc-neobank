@@ -56,10 +56,13 @@ function toAppChain<Kit extends EVMChainDefinition>(
   };
 }
 
+// The pinned SDKs still point to the retired arc.network RPC.
+const ARC_RPC_URL = "https://rpc.testnet.arc.io";
+
 export const ARC = toAppChain(
   "Arc",
-  arcTestnet,
-  ArcTestnet,
+  { ...arcTestnet, rpcUrls: { default: { http: [ARC_RPC_URL] } } },
+  { ...ArcTestnet, rpcEndpoints: [ARC_RPC_URL] },
   `${arcTestnet.blockExplorers.default.url}/api/v2`,
 );
 

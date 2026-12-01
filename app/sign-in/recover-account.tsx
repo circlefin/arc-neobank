@@ -19,10 +19,12 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import type { WebAuthnKey } from "@zerodev/webauthn-key";
 import type { Address } from "viem";
 import { Button } from "@/components/ui/button";
-import { isBackupPasskeyFor, recoverAccount } from "@/lib/business-account";
+import { recoverAccount, RecoveryError } from "@/lib/account-recovery";
+import { isBackupPasskeyFor } from "@/lib/business-account";
 import {
   confirmNewPasskey,
   createPasskey,
@@ -47,6 +49,7 @@ export function RecoverAccount({
   const router = useRouter();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
+  const replacement = useRef<WebAuthnKey | null>(null);
 
   async function recover() {
     const backupPasskey = await requestBackupPasskey();
@@ -55,7 +58,8 @@ export function RecoverAccount({
       return;
     }
 
-    const newPasskey = await createPasskey(email, "main");
+    const newPasskey = replacement.current ?? await createPasskey(email, "main");
+    replacement.current = newPasskey;
     await recoverAccount(accountAddress, backupPasskey, newPasskey);
     // Signing in with the new passkey is what proves to our server it's now the account's.
     await confirmNewPasskey(newPasskey);
@@ -71,7 +75,7 @@ export function RecoverAccount({
     } catch (caught) {
       console.error(caught);
       setError(
-        describePasskeyError(
+        caught instanceof RecoveryError ? caught.message : describePasskeyError(
           caught,
           "We couldn't recover your account. Try again.",
         ),
@@ -84,7 +88,7 @@ export function RecoverAccount({
   return (
     <div className="flex w-full max-w-sm flex-col gap-4">
       <p className="text-center">
-        Use your backup passkey. You&apos;ll then create a new passkey and sign in with it.
+        Use your backup passkey, then create a new one. You may need to confirm on each protected network.
       </p>
 
       {error && (

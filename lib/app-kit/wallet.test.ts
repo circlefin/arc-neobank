@@ -20,6 +20,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Address, Hex } from "viem";
 import { ARC } from "@/lib/chains";
+import type { OperationReceipt } from "./core";
 import type { KernelClient } from "./kernel-provider";
 import { createKernelWallet, type BusinessWallet } from "./wallet";
 
@@ -31,10 +32,11 @@ const SIGNATURE: Hex = "0xdd";
 const KEY = "a1b2c3";
 
 // A ZeroDev client whose operations land with `success`, counting what it's asked to send.
-function setup({ success = true }: { success?: boolean } = {}) {
+function setup({ success = true, loseAcknowledgement = false } = {}) {
   let sends = 0;
   const receipt = {
     success,
+    logs: [],
     receipt: {
       transactionHash: TRANSACTION_HASH,
       blockHash: TRANSACTION_HASH,
@@ -55,11 +57,14 @@ function setup({ success = true }: { success?: boolean } = {}) {
         return SIGNATURE;
       },
     },
-    async sendUserOperation() {
+    async sendUserOperation(_args, trackSubmission) {
+      trackSubmission?.(OPERATION_HASH);
       sends += 1;
+      if (loseAcknowledgement && sends === 1) throw new Error("Timed out during submission.");
       return OPERATION_HASH;
     },
-    async waitForUserOperationReceipt() {
+    async waitForUserOperationReceipt({ hash }) {
+      assert.equal(hash, OPERATION_HASH);
       return receipt;
     },
     async getUserOperationReceipt() {
@@ -72,12 +77,35 @@ function setup({ success = true }: { success?: boolean } = {}) {
 
 // Sends a payment the way the Unified Balance deposit does, but fails after it went out,
 // like a response lost to a timeout.
-async function payThenLoseTheResponse(wallet: BusinessWallet) {
+async function pay(wallet: BusinessWallet): Promise<OperationReceipt> {
   await wallet.adapter.batchExecute([{ to: VAULT, data: "0x01" }], ARC.kit);
+  return { transactionHash: TRANSACTION_HASH };
+}
+
+async function payThenLoseTheResponse(wallet: BusinessWallet): Promise<never> {
+  await pay(wallet);
   throw new Error("Timed out.");
 }
 
 describe("runOnce", () => {
+  test("reconciles the signed operation after losing the bundler acknowledgement", async () => {
+    const { wallet, sends } = setup({ loseAcknowledgement: true });
+    await assert.rejects(wallet.runOnce(KEY, pay));
+    const receipt = await wallet.runOnce(KEY, pay);
+
+    assert.equal(receipt.transactionHash, TRANSACTION_HASH);
+    assert.equal(sends(), 1);
+  });
+
+  test("overlapping calls with the same key share one submission", async () => {
+    const { wallet, sends } = setup();
+    const first = wallet.runOnce(KEY, pay);
+    const second = wallet.runOnce(KEY, pay);
+
+    assert.deepEqual(await first, await second);
+    assert.equal(sends(), 1);
+  });
+
   test("returns the earlier try's receipt instead of paying again", async () => {
     const { wallet, sends } = setup();
     await assert.rejects(wallet.runOnce(KEY, payThenLoseTheResponse), /Timed out/);

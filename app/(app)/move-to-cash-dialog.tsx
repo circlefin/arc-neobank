@@ -21,6 +21,7 @@
 import { ArrowRight, Cash } from "iconoir-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { privateKeyToAddress } from "viem/accounts";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -32,6 +33,7 @@ import {
 } from "@/components/ui/dialog";
 import { failOperation, type OperationError } from "@/lib/app-kit/core";
 import {
+  authorizeUnifiedBalanceSpending,
   moveToCash,
   quoteMaxMoveToCash,
   quoteMoveToCash,
@@ -107,7 +109,16 @@ function MoveToCashFlow({ passkeyId, unifiedBalance, onComplete }: MoveToCashFlo
     try {
       const receipt = await moveToCash(
         { account: wallet.address, quote: confirmed, idempotencyKey: idempotencyKey.key },
-        () => unlockUnifiedBalanceKey(passkeyId),
+        async () => {
+          const privateKey = await unlockUnifiedBalanceKey(passkeyId);
+          await authorizeUnifiedBalanceSpending(
+            wallet,
+            confirmed,
+            privateKeyToAddress(privateKey),
+            idempotencyKey.key,
+          );
+          return privateKey;
+        },
       );
       toast.success("Moved to cash", {
         description: `${formatTokenAmount(confirmed.amount)} USDC is now in your cash on Arc.`,
@@ -145,7 +156,7 @@ function MoveToCashFlow({ passkeyId, unifiedBalance, onComplete }: MoveToCashFlo
     return (
       <ProcessingStep
         title="Moving to cash"
-        description="Moving your Unified Balance into cash on Arc. Confirm with your passkey if asked. This takes under a minute."
+        description="Moving your Unified Balance into cash on Arc. Confirm with your passkey if asked."
       />
     );
   }

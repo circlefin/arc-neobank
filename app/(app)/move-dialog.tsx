@@ -48,14 +48,15 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import {
   BRIDGE_STAGES,
+  createBridgeStore,
   executeBridge,
   quoteBridge,
   resumeBridge,
   type BridgeOutcome,
-  type InterruptedBridge,
   type BridgeQuote,
   type BridgeRoute,
   type BridgeStage,
+  type PendingBridge,
   type StageStatus,
   type StageUpdate,
 } from "@/lib/app-kit/bridge";
@@ -70,6 +71,7 @@ import {
   type PayoutChain,
 } from "@/lib/chains";
 import { formatAddress, formatTokenAmount, parseAmount } from "@/lib/format";
+import { reportError } from "@/lib/monitoring";
 import { isSolanaAddress } from "@/lib/solana";
 import { AmountField } from "./amount-field";
 import { useBusinessWallet, useRefreshBalances } from "./business-wallet";
@@ -81,7 +83,6 @@ import {
   viewTransactionAction,
 } from "./flow-steps";
 import { TokenLabel } from "./token-select";
-import { useIdempotencyKey } from "./use-idempotency-key";
 import { useQuote } from "./use-quote";
 
 type Direction = "out" | "in";
@@ -95,21 +96,29 @@ type MoveDialogProps = {
 
 // Moves USDC between cash on Arc and the account on another chain, or out to a Solana address.
 export function MoveDialog({ cash, chains }: MoveDialogProps) {
+  const wallet = useBusinessWallet();
   const [open, setOpen] = useState(false);
   const [step, setStep] = useState<Step>("details");
+  const [pending, setPending] = useState<PendingBridge | null>(null);
+  const [storageError, setStorageError] = useState(false);
+
+  function changeOpen(nextOpen: boolean) {
+    if (step === "moving") return;
+    if (nextOpen) {
+      try {
+        const saved = createBridgeStore(wallet.address).load();
+        setPending(saved);
+        setStep(saved ? "interrupted" : "details");
+        setStorageError(false);
+      } catch {
+        setStorageError(true);
+      }
+    }
+    setOpen(nextOpen);
+  }
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(nextOpen) => {
-        // Closing mid-move would drop its progress.
-        if (step !== "moving") setOpen(nextOpen);
-      }}
-      // A paused move stays, so reopening shows where it stopped and Resume.
-      onOpenChangeComplete={(isOpen) => {
-        if (!isOpen && step !== "interrupted") setStep("details");
-      }}
-    >
+    <Dialog open={open} onOpenChange={changeOpen}>
       <DialogTrigger render={<Button type="button" variant="outline" size="lg" />}>
         <ArrowSeparate data-icon="inline-start" />
         Move
@@ -117,15 +126,28 @@ export function MoveDialog({ cash, chains }: MoveDialogProps) {
       <DialogContent
         className="sm:max-w-md"
         showCloseButton={step !== "moving"}
-        keepMounted={step === "interrupted"}
       >
-        <MoveFlow
-          cash={cash}
-          chains={chains}
-          step={step}
-          onStepChange={setStep}
-          onComplete={() => setOpen(false)}
-        />
+        {storageError ? (
+          <DialogHeader>
+            <DialogTitle>Couldn&apos;t read saved moves</DialogTitle>
+            <DialogDescription role="alert">
+              Allow this site to use browser storage, then reopen Move.
+            </DialogDescription>
+          </DialogHeader>
+        ) : (
+          <MoveFlow
+            cash={cash}
+            chains={chains}
+            step={step}
+            pending={pending}
+            onStepChange={setStep}
+            onPendingChange={setPending}
+            onComplete={() => {
+              setStep("details");
+              setOpen(false);
+            }}
+          />
+        )}
       </DialogContent>
     </Dialog>
   );
@@ -144,20 +166,23 @@ const WAITING_STAGES: Stages = {
 
 type MoveFlowProps = MoveDialogProps & {
   step: Step;
+  pending: PendingBridge | null;
   onStepChange: (step: Step) => void;
+  onPendingChange: (pending: PendingBridge | null) => void;
   onComplete: () => void;
 };
 
-function MoveFlow({ cash, chains, step, onStepChange: setStep, onComplete }: MoveFlowProps) {
+function MoveFlow({
+  cash, chains, step, pending, onStepChange: setStep, onPendingChange: setPending, onComplete,
+}: MoveFlowProps) {
   const wallet = useBusinessWallet();
   const refreshBalances = useRefreshBalances();
-  const idempotencyKey = useIdempotencyKey();
   const [direction, setDirection] = useState<Direction>("out");
   const [other, setOther] = useState<AppChain | PayoutChain>(OTHER_CHAINS[0]);
   const [recipient, setRecipient] = useState("");
   const [amount, setAmount] = useState("");
   const [stages, setStages] = useState<Stages>(WAITING_STAGES);
-  const [interrupted, setInterrupted] = useState<InterruptedBridge | null>(null);
+  const [submittedQuote, setSubmittedQuote] = useState<BridgeQuote | null>(null);
   const [failure, setFailure] = useState<OperationError | null>(null);
 
   // Only the account's own chains can send into Arc, so Solana is always out of Arc.
@@ -189,21 +214,25 @@ function MoveFlow({ cash, chains, step, onStepChange: setStep, onComplete }: Mov
     },
   );
   const quote = quoteState.status === "ready" ? quoteState.quote : null;
+  const progressQuote = pending?.quote ?? submittedQuote;
 
   function trackStage({ stage, status }: StageUpdate) {
     setStages((current) => ({ ...current, [stage]: status }));
   }
 
   async function run(move: () => Promise<BridgeOutcome>, confirmed: BridgeQuote) {
+    setSubmittedQuote(confirmed);
     setStep("moving");
     try {
       const outcome = await move();
       if (outcome.status === "interrupted") {
+        if (outcome.error) reportError({ area: "bridge confirmation", error: outcome.error });
         if (outcome.failedStage) trackStage({ stage: outcome.failedStage, status: "failed" });
-        setInterrupted(outcome);
+        setPending(outcome.pending);
         setStep("interrupted");
         return;
       }
+      setPending(null);
       toast.success("Money moved", {
         description: `${formatTokenAmount(confirmed.received)} USDC arrived ${describeDestination(confirmed)}.`,
         action: viewTransactionAction(outcome.explorerUrl),
@@ -211,6 +240,20 @@ function MoveFlow({ cash, chains, step, onStepChange: setStep, onComplete }: Mov
       refreshBalances(outcome.arcReceipt);
       onComplete();
     } catch (caught) {
+      let saved: PendingBridge | null;
+      try {
+        saved = createBridgeStore(wallet.address).load();
+      } catch (storageError) {
+        setFailure(failOperation("bridge", storageError, "Couldn't check the saved transfer. Reopen Move to check again."));
+        setStep("failed");
+        return;
+      }
+      setPending(saved);
+      if (saved) {
+        reportError({ area: "bridge confirmation", error: caught });
+        setStep("interrupted");
+        return;
+      }
       setFailure(failOperation("bridge", caught, "The move didn't go through."));
       setStep("failed");
     }
@@ -218,17 +261,7 @@ function MoveFlow({ cash, chains, step, onStepChange: setStep, onComplete }: Mov
 
   function start(confirmed: BridgeQuote) {
     setStages(WAITING_STAGES);
-    void run(async () => {
-      const outcome = await wallet.runOnce(idempotencyKey.key, (keyed) =>
-        executeBridge(keyed, confirmed, trackStage),
-      );
-      // An earlier try already went through, so all there is is its receipt.
-      return "status" in outcome ? outcome : { status: "done", explorerUrl: outcome.explorerUrl };
-    }, confirmed);
-  }
-
-  function resume(confirmed: BridgeQuote, outcome: InterruptedBridge) {
-    void run(() => resumeBridge(wallet, outcome.result, trackStage), confirmed);
+    void run(() => executeBridge(wallet, confirmed, trackStage), confirmed);
   }
 
   if (step === "review" && quote) {
@@ -259,7 +292,7 @@ function MoveFlow({ cash, chains, step, onStepChange: setStep, onComplete }: Mov
     );
   }
 
-  if ((step === "moving" || step === "interrupted") && quote) {
+  if ((step === "moving" || step === "interrupted") && progressQuote) {
     return (
       <>
         <DialogHeader>
@@ -268,17 +301,17 @@ function MoveFlow({ cash, chains, step, onStepChange: setStep, onComplete }: Mov
           </DialogTitle>
           <DialogDescription>
             {step === "moving"
-              ? `Moving ${formatTokenAmount(quote.amount)} USDC from ${quote.from.label} to ${quote.to.label}. Keep this open until it's done.`
-              : "Your money is safe. Resume to finish the move from where it stopped. Nothing is sent twice."}
+              ? `Moving ${formatTokenAmount(progressQuote.amount)} USDC from ${progressQuote.from.label} to ${progressQuote.to.label}.`
+              : "Resume to check the original transfer and finish delivery."}
           </DialogDescription>
         </DialogHeader>
-        <StageList stages={stages} from={quote.from} to={quote.to} />
-        {step === "interrupted" && interrupted && (
+        <StageList stages={stages} from={progressQuote.from} to={progressQuote.to} />
+        {step === "interrupted" && pending && (
           <Button
             type="button"
             size="lg"
             className="w-full"
-            onClick={() => resume(quote, interrupted)}
+            onClick={() => run(() => resumeBridge(wallet, pending, trackStage), pending.quote)}
           >
             Resume
           </Button>
@@ -293,7 +326,7 @@ function MoveFlow({ cash, chains, step, onStepChange: setStep, onComplete }: Mov
         title="Money wasn't moved"
         error={failure}
         onRetry={quote ? () => start(quote) : undefined}
-        onBack={() => setStep("review")}
+        onBack={() => setStep(quote ? "review" : "details")}
       />
     );
   }
@@ -401,10 +434,7 @@ function MoveFlow({ cash, chains, step, onStepChange: setStep, onComplete }: Mov
         size="lg"
         className="w-full"
         disabled={!quote || isOverBalance}
-        onClick={() => {
-          idempotencyKey.renew();
-          setStep("review");
-        }}
+        onClick={() => setStep("review")}
       >
         {quoteState.status === "loading" ? "Getting a quote…" : "Review"}
         <ArrowRight data-icon="inline-end" />

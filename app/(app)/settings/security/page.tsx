@@ -33,13 +33,16 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { requireOwner } from "@/lib/auth";
-import { hasBackupPasskey } from "@/lib/business-account";
+import { hasBackupPasskey, hasMatchingBackupPasskey } from "@/lib/business-account";
+import { OTHER_CHAINS } from "@/lib/chains";
 import { AddBackupPasskeyButton } from "../../add-backup-passkey-button";
 import { RecoverPasskeyAlert } from "./recover-passkey-alert";
 
 export default async function SecurityPage() {
   const { email, account } = await requireOwner();
   const backupPasskeyIsOn = await hasBackupPasskey(account.address);
+  const backupCoversBase = backupPasskeyIsOn &&
+    await hasMatchingBackupPasskey(account.address, OTHER_CHAINS[0]);
 
   return (
     <>
@@ -92,11 +95,12 @@ export default async function SecurityPage() {
               </ItemContent>
             </Item>
           </ItemGroup>
-          {!backupPasskeyIsOn && (
+          {!backupCoversBase && (
             <AddBackupPasskeyButton
               email={email}
               passkey={account.passkey}
               accountAddress={account.address}
+              extend={backupPasskeyIsOn}
             />
           )}
           {backupPasskeyIsOn && (

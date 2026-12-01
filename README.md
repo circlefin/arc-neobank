@@ -84,7 +84,7 @@ Manage a business treasury on Arc Testnet with a passkey. This [Next.js](https:/
 - ZeroDev permissions enforce Operator payment limits, currencies, and expiry onchain.
 - Server routes proxy requests that require secrets. Balances and positions are read onchain; transaction history comes from the Arc Testnet explorer API.
 
-**Recovery limitation:** Backup-passkey recovery works on Arc only. After recovery, adding or moving money from another chain is unavailable, and existing Unified Balance funds cannot be moved to cash. Moving to cash also requires a browser and passkey that support the WebAuthn PRF extension.
+**Passkey recovery:** Add a backup passkey in Settings > Security to protect Arc and Base before adding to Unified Balance. If you already set up an Arc backup, use **Protect Base with backup passkey** to extend it. Recovery revokes existing Gateway delegates on the protected networks. Your next move to cash authorizes a signer derived from the replacement passkey, which requires WebAuthn PRF support. A previously deployed Base account with active Gateway delegates needs its own backup enabled before the original passkey is lost.
 
 ## Environment Variables
 

@@ -20,6 +20,7 @@ import type { WebAuthnKey } from "@zerodev/webauthn-key";
 import { redirect } from "next/navigation";
 import { isAddress, toHex, type Address } from "viem";
 import { HOME_PATH } from "@/app/(app)/nav-items";
+import { hasActiveGatewayDelegates } from "@/lib/account-recovery";
 import {
   ACCOUNT_ADDRESS_CLAIM,
   PASSKEY_ID_CLAIM,
@@ -198,6 +199,8 @@ async function confirmAccountPasskey(
   if (!isSamePublicKey(currentPasskey, signedInPasskey)) return false;
 
   if (!isSamePublicKey(passkey, signedInPasskey)) {
+    // A recovery interrupted after rotation cannot skip delegate revocation by signing in here.
+    if (await hasActiveGatewayDelegates(address)) return false;
     await saveBusinessAccount(userId, { passkey: signedInPasskey, address });
   }
   return true;

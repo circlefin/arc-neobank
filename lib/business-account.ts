@@ -66,8 +66,8 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
-import { arcTestnet } from "viem/chains";
 import { recordUserOperationIncluded, recordUserOperationSent } from "./diagnostics";
+import { APP_CHAINS, ARC, type AppChain } from "./chains";
 import { TOKEN_ADDRESSES, type Token } from "./tokens";
 
 export const ENTRY_POINT = getEntryPoint("0.7");
@@ -101,8 +101,8 @@ const PASSKEY_STORAGE_ABI = parseAbi([
 // Bundler and paymaster calls go through our server, which holds the ZeroDev project id.
 const ZERODEV_RPC_PATH = "/api/zerodev";
 
-const arcClient = createPublicClient({ chain: arcTestnet, transport: http() });
-const chainClients = new Map<number, PublicClient>([[arcTestnet.id, arcClient]]);
+const arcClient = createPublicClient({ chain: ARC.viem, transport: http() });
+const chainClients = new Map<number, PublicClient>([[ARC.viem.id, arcClient]]);
 
 const MILLISECONDS_PER_SECOND = 1_000;
 
@@ -147,7 +147,7 @@ export function getChainClient(chain: Chain) {
 export async function createBusinessAccount(
   passkey: WebAuthnKey,
   address?: Address,
-  chain: Chain = arcTestnet,
+  chain: Chain = ARC.viem,
 ) {
   const client = getChainClient(chain);
   return createKernelAccount(client, {
@@ -158,18 +158,37 @@ export async function createBusinessAccount(
   });
 }
 
-export async function hasBackupPasskey(accountAddress: Address) {
-  const code = await arcClient.getCode({ address: accountAddress });
+async function readBackupPasskey(accountAddress: Address, chain: AppChain) {
+  const client = getChainClient(chain.viem);
+  const code = await client.getCode({ address: accountAddress });
   // An account that isn't onchain yet has no backup passkey.
-  if (!code) return false;
+  if (!code) return null;
 
-  const { signer } = await arcClient.readContract({
+  const { signer } = await client.readContract({
     address: accountAddress,
     abi: KernelV3AccountAbi,
     functionName: "permissionConfig",
     args: [BACKUP_PASSKEY_PERMISSION_ID],
   });
-  return signer === WEBAUTHN_SIGNER_CONTRACT_V0_0_4;
+  if (signer !== WEBAUTHN_SIGNER_CONTRACT_V0_0_4) return null;
+  const [pubX, pubY] = await client.readContract({
+    address: WEBAUTHN_SIGNER_CONTRACT_V0_0_4,
+    abi: PASSKEY_STORAGE_ABI,
+    functionName: "webAuthnSignerStorage",
+    // Kernel keys signer storage by the permission id, left-aligned in 32 bytes.
+    args: [pad(BACKUP_PASSKEY_PERMISSION_ID, { dir: "right" }), accountAddress],
+  });
+  return { pubX, pubY };
+}
+
+export async function hasBackupPasskey(accountAddress: Address) {
+  return (await readBackupPasskey(accountAddress, ARC)) !== null;
+}
+
+export async function hasMatchingBackupPasskey(accountAddress: Address, chain: AppChain) {
+  const main = await readBackupPasskey(accountAddress, ARC);
+  if (!main) return false;
+  return chain === ARC || isBackupPasskeyFor(accountAddress, main, chain);
 }
 
 export async function readCashBalances(
@@ -187,20 +206,15 @@ export const getCashBalances = cache(readCashBalances);
 
 export async function isBackupPasskeyFor(
   accountAddress: Address,
-  backupPasskey: WebAuthnKey,
+  backupPasskey: Pick<WebAuthnKey, "pubX" | "pubY">,
+  chain: AppChain = ARC,
 ) {
-  const [pubX, pubY] = await arcClient.readContract({
-    address: WEBAUTHN_SIGNER_CONTRACT_V0_0_4,
-    abi: PASSKEY_STORAGE_ABI,
-    functionName: "webAuthnSignerStorage",
-    // Kernel keys signer storage by the permission id, left-aligned in 32 bytes.
-    args: [pad(BACKUP_PASSKEY_PERMISSION_ID, { dir: "right" }), accountAddress],
-  });
-  return pubX === backupPasskey.pubX && pubY === backupPasskey.pubY;
+  const stored = await readBackupPasskey(accountAddress, chain);
+  return stored?.pubX === backupPasskey.pubX && stored.pubY === backupPasskey.pubY;
 }
 
-export async function readAccountPasskey(accountAddress: Address) {
-  const [pubX, pubY] = await arcClient.readContract({
+export async function readAccountPasskey(accountAddress: Address, chain: AppChain = ARC) {
+  const [pubX, pubY] = await getChainClient(chain.viem).readContract({
     address: PASSKEY_VALIDATOR_ADDRESS,
     abi: PASSKEY_STORAGE_ABI,
     functionName: "webAuthnValidatorStorage",
@@ -214,37 +228,47 @@ export async function addBackupPasskey(
   accountAddress: Address,
   backupPasskey: WebAuthnKey,
 ) {
-  const passkeyValidator = await toBusinessPasskeyValidator(passkey);
-  const account = await createKernelAccount(arcClient, {
-    plugins: {
-      sudo: passkeyValidator,
-      regular: await toBackupPasskeyValidator(backupPasskey),
-      action: RECOVERY_ACTION,
-    },
-    entryPoint: ENTRY_POINT,
-    kernelVersion: KERNEL_V3_1,
-    address: accountAddress,
-  });
-  // The backup passkey may only run a recovery, so it is added by recovering to the current passkey.
-  await sendRecovery(account, await passkeyValidator.getEnableData());
+  // Install on Arc first so existing accounts can resume an interrupted enrollment from Settings.
+  for (const chain of APP_CHAINS) {
+    if (await isBackupPasskeyFor(accountAddress, backupPasskey, chain)) continue;
+    const client = getChainClient(chain.viem);
+    const passkeyValidator = await toBusinessPasskeyValidator(passkey, client);
+    const account = await createKernelAccount(client, {
+      plugins: {
+        sudo: passkeyValidator,
+        regular: await toBackupPasskeyValidator(backupPasskey, client),
+        action: RECOVERY_ACTION,
+      },
+      entryPoint: ENTRY_POINT,
+      kernelVersion: KERNEL_V3_1,
+      address: accountAddress,
+    });
+    // The backup may only run a recovery, so install it by recovering to the current passkey.
+    await sendRecovery(account, await passkeyValidator.getEnableData(), chain);
+  }
 }
 
-export async function recoverAccount(
+export async function rotateAccountPasskey(
   accountAddress: Address,
   backupPasskey: WebAuthnKey,
   newPasskey: WebAuthnKey,
+  chain: AppChain,
 ) {
-  const account = await createKernelAccount(arcClient, {
+  const current = await readAccountPasskey(accountAddress, chain);
+  if (current.pubX === newPasskey.pubX && current.pubY === newPasskey.pubY) return;
+
+  const client = getChainClient(chain.viem);
+  const account = await createKernelAccount(client, {
     plugins: {
-      regular: await toBackupPasskeyValidator(backupPasskey),
+      regular: await toBackupPasskeyValidator(backupPasskey, client),
       action: RECOVERY_ACTION,
     },
     entryPoint: ENTRY_POINT,
     kernelVersion: KERNEL_V3_1,
     address: accountAddress,
   });
-  const newPasskeyValidator = await toBusinessPasskeyValidator(newPasskey);
-  await sendRecovery(account, await newPasskeyValidator.getEnableData());
+  const newPasskeyValidator = await toBusinessPasskeyValidator(newPasskey, client);
+  await sendRecovery(account, await newPasskeyValidator.getEnableData(), chain);
 }
 
 // The Owner's passkey signs off on the permission. It goes onchain with the Operator's first payment.
@@ -430,9 +454,9 @@ async function toBusinessPasskeyValidator(
   });
 }
 
-async function toBackupPasskeyValidator(backupPasskey: WebAuthnKey) {
-  return toPermissionValidator(arcClient, {
-    signer: await toWebAuthnSigner(arcClient, {
+async function toBackupPasskeyValidator(backupPasskey: WebAuthnKey, client: PublicClient) {
+  return toPermissionValidator(client, {
+    signer: await toWebAuthnSigner(client, {
       webAuthnKey: backupPasskey,
       webAuthnSignerVersion: PERMISSION_PASSKEY_SIGNER_VERSION,
     }),
@@ -490,7 +514,7 @@ async function toOperatorValidator({
 // Browser only: sends the account's operations on `chain`, with gas paid by ZeroDev's paymaster.
 export function createAccountClient(
   account: BusinessAccount,
-  chain: Chain = arcTestnet,
+  chain: Chain = ARC.viem,
 ) {
   const zeroDevRpc = http(
     new URL(`${ZERODEV_RPC_PATH}?chainId=${chain.id}`, window.location.origin)
@@ -512,8 +536,8 @@ export function createAccountClient(
   });
 }
 
-async function sendRecovery(account: BusinessAccount, passkeyData: Hex) {
-  const accountClient = createAccountClient(account);
+async function sendRecovery(account: BusinessAccount, passkeyData: Hex, chain: AppChain) {
+  const accountClient = createAccountClient(account, chain.viem);
   const userOperationHash = await accountClient.sendUserOperation({
     callData: encodeFunctionData({
       abi: RECOVERY_ACTION_ABI,

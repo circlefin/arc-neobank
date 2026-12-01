@@ -22,11 +22,12 @@ import {
   type BridgeResult,
   type BridgeStep,
 } from "@circle-fin/app-kit";
-import { ARC, type AppChain, type PayoutChain } from "@/lib/chains";
+import { isAddress, isAddressEqual, isHash, toEventSelector, type Address, type Hex } from "viem";
+import { ARC, SOLANA, findChainByKitName, type AppChain, type PayoutChain } from "@/lib/chains";
 import { recordBridgeStage } from "@/lib/diagnostics";
-import { requireSolanaWallet } from "@/lib/solana";
+import { isSolanaAddress, requireSolanaWallet } from "@/lib/solana";
 import { sumFeesInToken, toKitAmount, type OperationReceipt } from "./core";
-import type { BusinessWallet } from "./wallet";
+import type { BusinessWallet, OperationSubmission } from "./wallet";
 
 export type BridgeRoute =
   // Between the account's own wallets.
@@ -54,17 +55,16 @@ export type StageUpdate = {
   explorerUrl?: string;
 };
 
-// Some stages finished. `result` resumes the move from where it stopped.
-export type InterruptedBridge = {
-  status: "interrupted";
-  result: BridgeResult<string>;
-  failedStage?: BridgeStage;
-};
+export type PendingBridge = { quote: BridgeQuote; submission: OperationSubmission };
 
 export type BridgeOutcome =
   // `arcReceipt` is the send out of Arc, or the delivery into it. A move between other chains has none.
   | { status: "done"; explorerUrl?: string; arcReceipt?: OperationReceipt }
-  | InterruptedBridge;
+  | { status: "interrupted"; pending: PendingBridge; failedStage?: BridgeStage; error?: unknown };
+
+const MESSAGE_SENT = toEventSelector("MessageSent(bytes)");
+const CCTP_PROVIDER = "CCTPV2BridgingProvider";
+const CCTP_CONFIG = { transferSpeed: "FAST" } as const;
 
 export async function quoteBridge(
   wallet: BusinessWallet,
@@ -91,21 +91,153 @@ export async function quoteBridge(
 // confirms the transfer and delivers it on the destination chain.
 export async function executeBridge(
   wallet: BusinessWallet,
-  route: BridgeRoute,
+  quote: BridgeQuote,
   onStage: (update: StageUpdate) => void,
+  store = createBridgeStore(wallet.address),
 ): Promise<BridgeOutcome> {
-  const kit = trackStages(onStage);
-  return toOutcome(await kit.bridge(toBridgeParams(wallet, route)));
+  const lock = typeof navigator === "undefined" ? undefined : navigator.locks;
+  const execute = () => startBridge(wallet, quote, onStage, store);
+  return lock
+    ? lock.request("bridge:" + wallet.address.toLowerCase(), { ifAvailable: true }, (held) => {
+        if (!held) throw new Error("A move is already in progress for this account.");
+        return execute();
+      })
+    : execute();
 }
 
-// Picks up an interrupted move from the stage that failed, without repeating finished ones.
+async function startBridge(
+  wallet: BusinessWallet,
+  quote: BridgeQuote,
+  onStage: (update: StageUpdate) => void,
+  store: ReturnType<typeof createBridgeStore>,
+): Promise<BridgeOutcome> {
+  const existing = store.load();
+  if (existing) return { status: "interrupted", pending: existing };
+
+  let submittedHash: Hex | undefined;
+  const tracked = wallet.trackOperation((submission) => {
+    // Record the operation before the RPC call, including if the browser closes before its reply.
+    if (store.load()) throw new Error("Another move is awaiting confirmation.");
+    if (submission.chain.kitChain !== quote.from.kitChain) {
+      throw new Error("The source operation used a different chain.");
+    }
+    store.save({ quote, submission });
+    submittedHash = submission.hash;
+    return () => store.clear(submission.hash);
+  });
+  const kit = trackStages(onStage);
+  let result: BridgeResult<string>;
+  try {
+    result = await kit.bridge(toBridgeParams(tracked, quote));
+  } catch (error) {
+    const pending = store.load();
+    if (!pending) throw error;
+    return { status: "interrupted", pending, error };
+  }
+  return toOutcome(result, store, submittedHash);
+}
+
+// Resolve the original UserOperation before asking CCTP to continue from its burn.
 export async function resumeBridge(
   wallet: BusinessWallet,
-  result: BridgeResult<string>,
+  pending: PendingBridge,
   onStage: (update: StageUpdate) => void,
+  store = createBridgeStore(wallet.address),
 ): Promise<BridgeOutcome> {
+  const { quote, submission } = pending;
+  const receipt = await wallet.waitForOperation(submission);
+  const sourceContracts = quote.from.kit.cctp?.contracts.v2;
+  const transmitter = sourceContracts && "messageTransmitter" in sourceContracts
+    ? sourceContracts.messageTransmitter
+    : undefined;
+  const burned = receipt && transmitter && isAddress(transmitter) && receipt.logs.some(({ address, topics }) =>
+    isAddressEqual(address, transmitter) && topics[0] === MESSAGE_SENT,
+  );
+  if (!receipt || !burned) {
+    store.clear(submission.hash);
+    throw new Error("The source operation finished without sending USDC.");
+  }
+
+  onStage({ stage: "approve", status: "done" });
+  onStage({ stage: "burn", status: "done", explorerUrl: receipt.explorerUrl });
+  const recipient = "recipient" in quote ? quote.recipient : wallet.address;
+  const result: BridgeResult<string> = {
+    state: "pending",
+    provider: CCTP_PROVIDER,
+    source: { address: wallet.address, chain: quote.from.kit },
+    destination: {
+      address: recipient,
+      chain: quote.to.kit,
+      recipientAddress: recipient,
+      useForwarder: true,
+    },
+    amount: toKitAmount(quote.amount),
+    token: "USDC",
+    config: CCTP_CONFIG,
+    steps: [{ name: "burn", state: "success", txHash: receipt.transactionHash, explorerUrl: receipt.explorerUrl }],
+  };
   const kit = trackStages(onStage);
-  return toOutcome(await kit.retryBridge(result, { from: wallet.adapter }));
+  return toOutcome(await kit.retryBridge(result, { from: wallet.adapter }), store, submission.hash);
+}
+
+// A browser reload needs only the original route and source UserOperation hash. The latter is
+// public after broadcast. Never store a signed operation or WebAuthn credential here.
+export function createBridgeStore(
+  account: Address,
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">,
+) {
+  const key = `pending-bridge:${account.toLowerCase()}`;
+  let memory: string | null = null;
+  const browserStorage = () => storage ?? (typeof window === "undefined" ? undefined : window.localStorage);
+  function load() {
+    const value = browserStorage()?.getItem(key) ?? memory;
+    return value === null ? null : parsePendingBridge(value);
+  }
+  return {
+    load,
+    save({ quote, submission }: PendingBridge) {
+      const value = JSON.stringify({
+        from: quote.from.kitChain,
+        to: quote.to.kitChain,
+        recipient: "recipient" in quote ? quote.recipient : undefined,
+        amount: quote.amount.toString(),
+        fee: quote.fee.toString(),
+        hash: submission.hash,
+      });
+      const backing = browserStorage();
+      if (backing) backing.setItem(key, value);
+      else memory = value;
+    },
+    clear(hash: Hex) {
+      if (load()?.submission.hash !== hash) return;
+      browserStorage()?.removeItem(key);
+      memory = null;
+    },
+  };
+}
+
+function parsePendingBridge(value: string): PendingBridge {
+  const stored = JSON.parse(value) as Record<string, unknown> | null;
+  if (!stored) throw new Error("The pending move could not be read.");
+  const { recipient, hash, amount: savedAmount, fee: savedFee } = stored;
+  const from = typeof stored.from === "string" ? findChainByKitName(stored.from) : undefined;
+  const to = typeof stored.to === "string" ? findChainByKitName(stored.to) : undefined;
+  if (
+    !from || typeof hash !== "string" || !isHash(hash) ||
+    typeof savedAmount !== "string" || !/^\d+$/.test(savedAmount) ||
+    typeof savedFee !== "string" || !/^\d+$/.test(savedFee)
+  ) {
+    throw new Error("The pending move could not be read.");
+  }
+  const amount = BigInt(savedAmount);
+  const fee = BigInt(savedFee);
+  const amounts = { amount, fee, received: amount - fee, estimatedDuration: estimateDuration(from) };
+  const submission = { chain: from, hash };
+  if (to && recipient === undefined) return { quote: { ...amounts, from, to }, submission };
+  if (stored.to === SOLANA.kitChain && typeof recipient === "string" && isSolanaAddress(recipient)) {
+    return { quote: { ...amounts, from, to: SOLANA, recipient }, submission };
+  }
+  throw new Error("The pending move has an unsupported destination.");
 }
 
 function toBridgeParams(
@@ -123,7 +255,7 @@ function toBridgeParams(
     },
     amount: toKitAmount(route.amount),
     token: "USDC",
-    config: { transferSpeed: "FAST" },
+    config: CCTP_CONFIG,
   };
 }
 
@@ -142,28 +274,36 @@ function trackStages(onStage: (update: StageUpdate) => void) {
   return kit;
 }
 
-function toOutcome(result: BridgeResult<string>): BridgeOutcome {
-  if (result.state === "success") {
-    const mint = result.steps.find((step) => step.name === "mint");
-    return { status: "done", explorerUrl: mint?.explorerUrl, arcReceipt: findArcReceipt(result) };
+function toOutcome(
+  result: BridgeResult<string>,
+  store: ReturnType<typeof createBridgeStore>,
+  submittedHash?: Hex,
+): BridgeOutcome {
+  const mint = result.steps.findLast((step) => step.name === "mint" && step.state === "success");
+  if (result.state === "success" && mint?.txHash) {
+    if (submittedHash) store.clear(submittedHash);
+    return { status: "done", explorerUrl: mint.explorerUrl, arcReceipt: findArcReceipt(result) };
   }
-  const failed = result.steps.find((step) => step.state === "error");
-  // Until the send goes out, no money has left, so the move failed rather than paused.
-  if (!result.steps.some((step) => step.name === "burn" && step.state !== "error")) {
+  const failed = result.steps.findLast((step) => step.state === "error");
+  const pending = store.load();
+  if (!pending) {
     if (failed?.error instanceof Error) throw failed.error;
     throw new Error(failed?.errorMessage ?? "The move stopped before sending.");
   }
   return {
     status: "interrupted",
-    result,
+    pending,
     failedStage: BRIDGE_STAGES.find((stage) => stage === failed?.name),
+    error: failed?.error,
   };
 }
 
 function findArcReceipt({ source, destination, steps }: BridgeResult<string>) {
   const isFromArc = source.chain.chain === ARC.kitChain;
   if (!isFromArc && destination.chain.chain !== ARC.kitChain) return undefined;
-  const step = steps.find(({ name }) => name === (isFromArc ? "burn" : "mint"));
+  const step = steps.findLast(({ name, state }) =>
+    state === "success" && name === (isFromArc ? "burn" : "mint"),
+  );
   return step?.txHash ? { transactionHash: step.txHash, explorerUrl: step.explorerUrl } : undefined;
 }
 

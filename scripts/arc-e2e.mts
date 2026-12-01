@@ -44,6 +44,7 @@ import {
   readCredit,
 } from "@/lib/app-kit/borrow";
 import { describeOperationError } from "@/lib/app-kit/core";
+import { toKernelClient } from "@/lib/app-kit/kernel-provider";
 import { depositToVault, listVaults, readPositions, withdrawAllFromVault } from "@/lib/app-kit/earn";
 import { executeSend } from "@/lib/app-kit/send";
 import { executeSwap, quoteSwap } from "@/lib/app-kit/swap";
@@ -133,7 +134,7 @@ const accountClient = createKernelAccountClient({
 const address = account.address;
 const wallet = createKernelWallet(address, async (chain) => {
   if (chain.kitChain !== ARC.kitChain) throw new Error(`This check only signs on Arc, not ${chain.label}.`);
-  return accountClient;
+  return toKernelClient(accountClient);
 });
 
 const usdc = (amount: bigint) => `${formatTokenAmount(amount)} USDC`;
@@ -171,7 +172,7 @@ const steps: Record<Step, () => Promise<string>> = {
     // Smaller swaps can quote but find no route when sent.
     const request = { from: "USDC", to: "EURC", amountIn: STEP_USDC.swap, slippageBasisPoints: BigInt(100) } as const;
     const quote = await quoteSwap(wallet, request);
-    const receipt = await executeSwap(wallet, request);
+    const receipt = await executeSwap(wallet, quote);
     const after = (await readTreasury(address)).cash;
     if (after.EURC <= before.EURC) throw new Error("EURC didn't increase.");
     return `1 USDC → ${formatTokenAmount(after.EURC - before.EURC)} EURC (quoted ${formatTokenAmount(quote.expectedOut)}, impact ${quote.priceImpactBasisPoints} bps) ${receipt.explorerUrl}`;
@@ -251,7 +252,7 @@ const steps: Record<Step, () => Promise<string>> = {
     const route = { from: ARC, to: OTHER_CHAINS[0], amount: STEP_USDC["move-out"] };
     const quote = await quoteBridge(wallet, route);
     const stages: string[] = [];
-    const outcome = await executeBridge(wallet, route, ({ stage, status }) => {
+    const outcome = await executeBridge(wallet, quote, ({ stage, status }) => {
       if (status === "done" || status === "failed") stages.push(`${stage}:${status}`);
     });
     if (outcome.status !== "done") throw new Error(`Stopped at ${outcome.failedStage} (${stages.join(" ")}).`);
@@ -267,7 +268,7 @@ const steps: Record<Step, () => Promise<string>> = {
     const before = await readSolanaUsdc(recipient);
     const quote = await quoteBridge(wallet, route);
     const stages: string[] = [];
-    const outcome = await executeBridge(wallet, route, ({ stage, status }) => {
+    const outcome = await executeBridge(wallet, quote, ({ stage, status }) => {
       if (status === "done" || status === "failed") stages.push(`${stage}:${status}`);
     });
     if (outcome.status !== "done") throw new Error(`Stopped at ${outcome.failedStage} (${stages.join(" ")}).`);

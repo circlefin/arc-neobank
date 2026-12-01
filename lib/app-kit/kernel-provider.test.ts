@@ -18,7 +18,8 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { Address, Hex } from "viem";
+import { zeroAddress, type Address, type Hex } from "viem";
+import { getUserOperationHash } from "viem/account-abstraction";
 import {
   INTERNAL_ERROR,
   KernelProvider,
@@ -26,6 +27,7 @@ import {
   UNRECOGNIZED_CHAIN,
   UNSUPPORTED_METHOD,
   USER_REJECTED,
+  toKernelClient,
   type KernelClient,
 } from "./kernel-provider";
 
@@ -39,6 +41,47 @@ const BLOCK_HASH: Hex = "0xcc";
 const SIGNATURE: Hex = "0xdd";
 
 type SentCalls = Parameters<KernelClient["sendUserOperation"]>[0]["calls"];
+
+test("the exact signed UserOperation is registered before it goes to the bundler", async () => {
+  const operation = {
+    sender: ADDRESS,
+    callData: "0x0102",
+    nonce: BigInt(7),
+    callGasLimit: BigInt(100_000),
+    verificationGasLimit: BigInt(100_000),
+    preVerificationGas: BigInt(50_000),
+    maxFeePerGas: BigInt(2),
+    maxPriorityFeePerGas: BigInt(1),
+    signature: SIGNATURE,
+  } as const;
+  const entryPoint = { address: zeroAddress, version: "0.7" } as const;
+  const hash = getUserOperationHash({
+    userOperation: operation,
+    entryPointVersion: entryPoint.version,
+    entryPointAddress: entryPoint.address,
+    chainId: CHAIN_ID,
+  });
+  let registered: Hex | undefined;
+  const client = toKernelClient({
+    account: { entryPoint, signUserOperation: async () => SIGNATURE },
+    chain: { id: CHAIN_ID },
+    prepareUserOperation: async () => ({ ...operation, signature: "0x" }),
+    async request({ method, params }: { method: string; params: [{ nonce: Hex; signature: Hex }, Address] }) {
+      assert.equal(registered, hash);
+      assert.equal(method, "eth_sendUserOperation");
+      assert.equal(params[0].nonce, "0x7");
+      assert.equal(params[0].signature, SIGNATURE);
+      assert.equal(params[1], entryPoint.address);
+      throw new Error("The acknowledgement was lost.");
+    },
+  } as unknown as Parameters<typeof toKernelClient>[0]);
+
+  await assert.rejects(client.sendUserOperation({ calls: [] }, (expectedHash) => {
+    registered = expectedHash;
+    return () => { registered = undefined; };
+  }), /acknowledgement was lost/);
+  assert.equal(registered, hash);
+});
 
 // A ZeroDev client that records what it's asked to send, without a chain or a passkey.
 function setup({
@@ -69,6 +112,7 @@ function setup({
       return {
         success,
         reason,
+        logs: [],
         receipt: {
           transactionHash: TRANSACTION_HASH,
           blockHash: BLOCK_HASH,

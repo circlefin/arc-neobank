@@ -25,19 +25,21 @@ import { useState } from "react";
 import { toast } from "sonner";
 import type { Address } from "viem";
 import { Button } from "@/components/ui/button";
-import { addBackupPasskey } from "@/lib/business-account";
-import { createPasskey, describePasskeyError } from "../passkey";
+import { addBackupPasskey, isBackupPasskeyFor } from "@/lib/business-account";
+import { createPasskey, describePasskeyError, requestBackupPasskey } from "../passkey";
 
 type AddBackupPasskeyButtonProps = {
   email: string;
   passkey: WebAuthnKey;
   accountAddress: Address;
+  extend?: boolean;
 };
 
 export function AddBackupPasskeyButton({
   email,
   passkey,
   accountAddress,
+  extend = false,
 }: AddBackupPasskeyButtonProps) {
   const router = useRouter();
   const [pending, setPending] = useState(false);
@@ -47,13 +49,17 @@ export function AddBackupPasskeyButton({
     setPending(true);
     setError(undefined);
     try {
-      const backupPasskey = await createPasskey(email, "backup");
+      const backupPasskey = extend
+        ? await requestBackupPasskey()
+        : await createPasskey(email, "backup");
+      if (extend && !(await isBackupPasskeyFor(accountAddress, backupPasskey))) {
+        setError("Choose the backup passkey already protecting your Arc account.");
+        return;
+      }
       await addBackupPasskey(passkey, accountAddress, backupPasskey);
-      toast.success("Backup passkey added", {
-        description: "Use it to get back in if you lose your passkey.",
+      toast.success("Backup passkey enabled", {
+        description: "It protects your account on Arc and Base.",
       });
-      // The page reads the backup passkey from the chain, so reload it.
-      router.refresh();
     } catch (caught) {
       console.error(caught);
       setError(
@@ -64,6 +70,8 @@ export function AddBackupPasskeyButton({
       );
     } finally {
       setPending(false);
+      // If Arc was protected before Base failed, offer to finish setup with the same backup.
+      router.refresh();
     }
   }
 
@@ -76,7 +84,7 @@ export function AddBackupPasskeyButton({
       )}
       <Button type="button" onClick={handleClick} disabled={pending} size="lg">
         <Key data-icon="inline-start" />
-        {pending ? "Adding backup passkey…" : "Add backup passkey"}
+        {pending ? "Setting up backup…" : extend ? "Protect Base with backup passkey" : "Add backup passkey"}
       </Button>
     </div>
   );
