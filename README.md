@@ -42,12 +42,18 @@ Manage a business treasury on Arc Testnet with a passkey. This [Next.js](https:/
 
 ## Getting Started
 
-1. Clone the repository and install dependencies:
+1. Clone the public repository over HTTPS:
 
    ```bash
-   git clone git@github.com:circlefin/arc-neobank.git
+   git clone https://github.com/circlefin/arc-neobank.git
    cd arc-neobank
-   npm install
+   ```
+
+   If you use nvm, run `nvm install` to install and select the Node.js version
+   in `.nvmrc`. Then install the dependencies from the checked-in lockfile:
+
+   ```bash
+   npm ci
    ```
 
 2. Start the local Supabase instance (requires Docker Desktop running):
@@ -181,7 +187,7 @@ A full run spends or holds up to 2.51 test USDC. Borrow also needs cirBTC collat
 
 5. **Check it.** Open `/api/health` on your domain. It answers `200` with `"status": "ok"` when every service is up, and `503` naming the ones that aren't. Point an uptime monitor at it. Settings > Developer shows what each check found.
 
-GitHub Actions runs lint, type checks, unit tests, and a build on pull requests and pushes to `main`.
+GitHub Actions runs lint, type checks, unit tests, and a build on pull requests and pushes to `master`.
 
 ## Security & Usage Model
 
