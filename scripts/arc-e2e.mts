@@ -33,6 +33,7 @@ import {
 import { getEntryPoint, KERNEL_V3_1 } from "@zerodev/sdk/constants";
 import { bytesToBigInt, formatUnits, http, isHex, keccak256, toHex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { waitFor } from "./arc-poll";
 import { executeBridge, quoteBridge } from "@/lib/app-kit/bridge";
 import {
   executeBorrow,
@@ -94,7 +95,6 @@ const UNIFIED_BALANCE_WAIT_MILLISECONDS = 5 * 60_000;
 const EARN_WAIT_MILLISECONDS = 2 * 60_000;
 const BORROW_AMOUNT = parseAmount("1");
 const SOLANA_WAIT_MILLISECONDS = 2 * 60_000;
-const POLL_MILLISECONDS = 10_000;
 const DAY_MILLISECONDS = 24 * 60 * 60_000;
 
 const ownerKey = process.env.ARC_E2E_OWNER_KEY;
@@ -138,17 +138,6 @@ const wallet = createKernelWallet(address, async (chain) => {
 });
 
 const usdc = (amount: bigint) => `${formatTokenAmount(amount)} USDC`;
-
-// Unified Balance and Earn show a change a little after it lands, so read until it's there.
-async function waitFor<T>(read: () => Promise<T>, isDone: (value: T) => boolean, waitMilliseconds: number) {
-  const deadline = Date.now() + waitMilliseconds;
-  let value = await read();
-  while (!isDone(value) && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, POLL_MILLISECONDS));
-    value = await read();
-  }
-  return value;
-}
 
 const steps: Record<Step, () => Promise<string>> = {
   async send() {
